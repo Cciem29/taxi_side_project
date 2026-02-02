@@ -1,0 +1,514 @@
+---
+title: "Taxi Side Project Forecast"
+format: html
+editor: visual
+---
+
+## Libraries and Data
+
+```{r}
+library(readr)
+library(fpp3)
+library(fable)
+library(fabletools)
+library(lubridate)
+library(expsmooth)
+library(lmtest)
+library(zoo)
+library(seasonal)
+library(ggplot2)
+library(seasonalview)
+library(aTSA)
+library(dplyr)
+```
+
+```{r}
+data <- read_csv('/Users/cole/Desktop/Code/Side_Projects/taxi_project/Data Files/cleaned_fhv_data_dec_2024.csv')
+
+```
+
+Roll Up the Data - NYC Wide first
+
+```{r}
+df <- data %>%
+  mutate(
+    pickup_hour = floor_date(pickup_datetime, unit = "hour")
+  )
+
+nyc_hourly <- df %>% 
+  group_by(pickup_hour) %>%
+  summarise(
+    demand = n(),
+
+    # weather (hourly aggregates)
+    temperature_F = mean(temperature_F, na.rm = TRUE),
+    wind_speed_mps = mean(wind_speed_mps, na.rm = TRUE),
+    snowfall_cm = sum(snowfall_cm, na.rm = TRUE),
+    precipitation_mm = sum(precipitation_mm, na.rm = TRUE),
+
+    .groups = "drop"
+  )
+
+
+nyc_hourly_ts <- nyc_hourly %>%
+  as_tsibble(index = pickup_hour)
+  
+```
+
+```{r}
+count_gaps(nyc_hourly_ts)
+```
+
+Roll up the data - By borough
+
+```{r}
+borough_hourly <- df %>% 
+  group_by(pickup_hour, pickup_borough) %>%
+  summarise(
+    demand = n(),
+
+    # weather (hourly aggregates)
+    temperature_F = mean(temperature_F, na.rm = TRUE),
+    wind_speed_mps = mean(wind_speed_mps, na.rm = TRUE),
+    snowfall_cm = sum(snowfall_cm, na.rm = TRUE),
+    precipitation_mm = sum(precipitation_mm, na.rm = TRUE),
+
+    .groups = "drop"
+  )
+
+
+borough_hourly_ts <- borough_hourly %>%
+  as_tsibble(key = pickup_borough,
+             index = pickup_hour)
+  
+```
+
+```{r}
+count_gaps(borough_hourly_ts)
+```
+
+TRAIN AND TEST SPLIT
+
+```{r}
+#Train for NYC wide
+train_nyc <- nyc_hourly_ts %>%
+  filter(pickup_hour < as.POSIXct("2024-12-22 00:00:00", tz = "UTC"))
+#Train for borough
+train_borough <- borough_hourly_ts %>%
+  filter(pickup_hour < as.POSIXct("2024-12-22 00:00:00", tz = "UTC"))
+
+#Test for NYC Wide
+test_nyc <- nyc_hourly_ts %>%
+  filter(pickup_hour >= as.POSIXct("2024-12-22 00:00:00", tz = "UTC"))
+#Test for Borough
+test_borough <- borough_hourly_ts %>%
+  filter(pickup_hour >= as.POSIXct("2024-12-22 00:00:00", tz = "UTC"))
+```
+
+VISUALIZE DATA USING STL
+
+```{r}
+#Decomp for NYC wide
+autoplot(nyc_hourly_ts,demand)
+
+
+decomp_nyc <- nyc_hourly_ts %>%
+  model(stl = STL(demand))
+
+components(decomp_nyc) %>%
+  autoplot() + theme_classic()
+
+#Decomp for by borough
+autoplot(borough_hourly_ts, demand)
+
+
+decomp_borough <- borough_hourly_ts %>%
+  model(stl = STL(demand))
+
+components(decomp_borough) %>%
+  autoplot() + theme_classic()
+```
+
+## Seasonality - all of NYC first
+
+```{r}
+#Check Seaonal Strength
+train_nyc %>%
+  features(demand, ~feat_stl(., .period = 24)) #Daily
+
+
+train_nyc %>%
+  features(demand, ~feat_stl(., .period = 168)) #Weekly
+```
+
+```{r}
+#Becasue there is multiple seasonalities, I will use fouriers terms
+
+#Step 1: get best K for daily
+k_daily_best <- train_nyc %>%
+  model(
+  `K = 1` = ARIMA(demand ~ fourier(K=1, period=24) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 2` = ARIMA(demand ~ fourier(K=2, period=24) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 3` = ARIMA(demand ~ fourier(K=3, period=24) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 4` = ARIMA(demand ~ fourier(K=4, period=24) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 5` = ARIMA(demand ~ fourier(K=5, period=24) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 6` = ARIMA(demand ~ fourier(K=6, period=24) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 7` = ARIMA(demand ~ fourier(K=7, period=24) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 8` = ARIMA(demand ~ fourier(K=8, period=24) + pdq(0,0,0) + PDQ(0,0,0)))
+
+glance(k_daily_best) %>% arrange(AICc)
+
+```
+
+```{r}
+#Get fouriers terms for weekly
+k_weekly_best <- train_nyc %>%
+  model(
+  `K = 1` = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=1, period=168) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 2` = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=2, period=168) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 3` = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=3, period=168) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 4` = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=4, period=168) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 5` = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=5, period=168) + pdq(0,0,0) + PDQ(0,0,0)),
+  `K = 6` = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(0,0,0) + PDQ(0,0,0)))
+
+glance(k_weekly_best) %>% arrange(AICc)
+```
+
+```{r}
+#Check stationarity before finding P and Q terms
+
+selected_base_model <- train_nyc %>%
+  model(ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(0,1,0) + PDQ(0,0,0)))
+  
+
+report(selected_base_model)
+
+selected_base_model%>%
+  gg_tsresiduals()
+
+selected_base_model %>%
+  residuals() %>%
+  ggPacf()
+
+#Check if stationary
+base_model_residuals <- selected_base_model %>%
+  augment() %>%
+  pull(.innov) %>% 
+  na.omit()       
+
+kpss_result <- tseries::kpss.test(base_model_residuals, null = "Level")
+
+print(kpss_result)
+```
+
+FITTING MODEL
+
+```{r}
+nyc_wide_model <- train_nyc %>%
+  model(
+    hand1 = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(0,1,0) + PDQ(1,0,2)),
+    hand2 = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(0,1,0) + PDQ(1,0,3)),
+    hand3 = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(0,1,0) + PDQ(2,0,0)),
+    hand4 = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(0,1,0) + PDQ(2,0,1)),
+    hand5 = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(0,1,0) + PDQ(2,0,2)),
+    hand6 = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(0,1,0) + PDQ(2,0,3)),
+    auto1 = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(0,1,0) + PDQ(D = 0))
+  )
+
+nyc_wide_model2 <-as.data.frame(nyc_wide_model)
+t(nyc_wide_model2)
+glance(nyc_wide_model) %>% arrange(AICc)
+
+#############
+hand4 <- train_nyc %>%
+  model(ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(0,1,0) + PDQ(2,0,1)))
+
+hand4%>%
+  gg_tsresiduals()
+
+hand4 %>%
+  residuals() %>%
+  ggPacf()
+
+#Check if stationary
+hand4_resid <- hand4 %>%
+  augment() %>%
+  pull(.innov) %>% 
+  na.omit()       
+
+kpss_result <- tseries::kpss.test(hand4_resid, null = "Level")
+
+print(kpss_result)
+
+
+############
+#Now lets find small p and q terms
+nyc_wide_small_model <- train_nyc %>%
+  model(
+    hand1 = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(1,1,2) + PDQ(2,0,1) + 1),
+    hand2 = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(2,0,2) + PDQ(2,0,1) + 1),
+    han3 = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(2,1,2) + PDQ(2,0,1) + 1),
+    hand4 = ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(2,0,2) + PDQ(2,0,0) + 1),
+    hand5 =  ARIMA(demand ~ fourier(K=5, period=24) + fourier(K=6, period=168) + pdq(2,1,2) + PDQ(2,0,0) + 1)
+  )
+
+nyc_wide_small_model2 <-as.data.frame(nyc_wide_small_model)
+t(nyc_wide_small_model2)
+glance(nyc_wide_small_model) %>% arrange(AICc)
+
+
+#################
+#Check for white noise
+selected <- nyc_wide_small_model %>% select(hand4)
+
+selected %>%  augment() %>% features(.innov, ljung_box, lag=24, dof=6)
+
+selected %>%  gg_tsresiduals()
+
+selected %>% residuals() %>% ggPacf(lag.max=48)
+
+```
+
+## Dynamic Regression
+
+```{r}
+nyc_dynamic_regression <- train_nyc %>%
+  mutate(
+    # Create the lag, but only for the most significant 'shock' variable
+    precip_lag1 = lag(precipitation_mm, 1),
+    temp_lag1 = lag(temperature_F, 1),
+    snow_lag1 = lag(snowfall_cm, 1)
+  ) %>%
+  filter(!is.na(precip_lag1)) %>%
+  model(
+    # Use d=0 since taxi demand is level-stationary
+    # Drop PDQ to (1,0,0) or (0,0,0) because Fourier already handles seasonality
+    hand_stable = ARIMA(box_cox(demand, 0.3235788) ~ 
+        fourier(K=5, period=24) + fourier(K=6, period=168) + 
+        temperature_F + wind_speed_mps + snowfall_cm + 
+        precipitation_mm + precip_lag1 + snow_lag1 +
+        pdq(3,0,2) + PDQ(1,0,2) + 1)
+  )
+
+
+glance(nyc_dynamic_regression)
+
+
+nyc_dynamic_regression %>%  gg_tsresiduals()
+nyc_dynamic_regression %>% residuals() %>% ggPacf(lag.max=50)
+nyc_dynamic_regression %>% residuals() %>% ggAcf(lag.max=50)
+
+nyc_dynamic_regression %>%  augment() %>% features(.innov, ljung_box, lag=24, dof=7)
+```
+
+## XGBoost
+
+```{r}
+# install.packages("recipes")
+# install.packages("xgboost")
+# install.packages("tidymodels")
+# install.packages("modeltime")
+# install.packages("timetk")
+
+library(recipes)
+library(xgboost)
+library(tidymodels)
+library(modeltime)
+library(timetk)
+library(lubridate)
+```
+
+```{r}
+# 1. Define the recipe
+recipe_spec <- recipe(demand ~ ., data = train_nyc) %>%
+  update_role(pickup_hour, new_role = "ID") %>% 
+  step_timeseries_signature(pickup_hour) %>%
+  # NEW: Handle new categories in test set
+  step_novel(all_nominal_predictors()) %>% 
+  # NEW: Remove columns that have only one value (zero variance)
+  step_zv(all_predictors()) %>% 
+  step_rm(contains("iso"), contains("xts"), contains("lbl"), 
+          contains("year"), contains("half"), contains("quarter")) %>%
+  step_fourier(pickup_hour, period = c(24, 168), K = 5) %>%
+  step_lag(demand, lag = c(1, 2, 24, 168)) %>%
+  step_naomit(all_predictors()) %>%
+  step_dummy(all_nominal_predictors(), one_hot = TRUE)
+
+
+model_spec_xgb <- boost_tree(
+  trees = 1000,
+  tree_depth = 6,
+  learn_rate = 0.01,
+  stop_iter = 50
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("regression")
+
+
+# 1. Re-fit the workflow with the improved recipe
+wflw_fit_xgb <- workflow() %>%
+  add_recipe(recipe_spec) %>%
+  add_model(model_spec_xgb) %>%
+  fit(train_nyc)
+
+# 2. Define the transformer function (more robustly)
+transformer_fun <- function(data) {
+  data %>% tk_augment_lags(demand, .lags = c(1, 2, 24, 168))
+}
+
+# 3. Create the recursive model
+model_recursive <- wflw_fit_xgb %>%
+  recursive(
+    transform  = transformer_fun,
+    train_tail = tail(train_nyc, 168)
+  )
+
+# 4. CALIBRATE WITHOUT NEW_DATA FIRST
+# This tests if the model can even handle itself
+modeltime_table(model_recursive) %>%
+  modeltime_calibrate(new_data = test_nyc_clean)
+
+full_data <- bind_rows(train_nyc, test_nyc) %>%
+  arrange(pickup_hour) %>%
+  tk_augment_lags(demand, .lags = c(1, 2, 24, 168))
+
+# 2. Filter for ONLY the test set time range
+# This keeps the lag values but removes the rows where pickup_hour or demand might be missing
+test_nyc_clean <- full_data %>%
+  filter(pickup_hour >= min(test_nyc$pickup_hour)) %>%
+  # Double check: remove any row that somehow still has an NA in the index
+  filter(!is.na(pickup_hour))
+
+# 1. Calibrate (calculate residuals on test set)
+calibration_tbl <- modeltime_table(model_recursive) %>%
+  modeltime_calibrate(new_data = test_nyc_clean)
+
+modeltime_table(model_recursive) %>%
+  modeltime_calibrate(new_data = test_nyc_clean, quiet = FALSE)
+
+str(train_nyc$pickup_hour)
+str(test_nyc_clean$pickup_hour)
+
+# 2. Accuracy Table
+calibration_tbl %>%
+  modeltime_accuracy() %>%
+  arrange(mape)
+
+calibration_tbl %>%
+  modeltime_forecast(
+    new_data    = test_nyc,
+    actual_data = train_nyc
+  ) %>%
+  plot_modeltime_forecast(.interactive = FALSE)
+```
+
+## Forecasting
+
+BASE ARIMA MODEL
+
+```{r}
+#####Just ARIMA model
+selected.for <- selected %>% fabletools::forecast(new_data = test_nyc) 
+
+selected.for %>%
+  autoplot(train_nyc) + geom_line(aes(y=.fitted), col="#D55", data=augment(selected)) + labs(y="Monthly Energy Usuage", title="Monthly Energy Usage - Holt Winters Multiplicative") + guides(color="none")
+
+autoplot(selected.for, color="#D55E00", level = NULL) + geom_line(aes(y = demand, color = "Actual"), data = test_nyc) +
+  geom_line(aes(y = .mean, color = "Forecast"), data = selected.for) + 
+  scale_color_manual(values = c("Forecast" = "#D55E00", "Actual" = "#000000")) +
+  labs(y="Demand", x="Hour", title="Total Demand of Uber/Lyft per Hour in NYC", subtitle = "Validation Data with SARIMAX Model", color = "")
+
+fabletools::accuracy(selected.for, test_nyc) %>% arrange(MAPE)
+
+
+
+
+
+```
+
+DYNAMIC REGRESSION MODEL
+
+```{r}
+# 1. Create a joined object for calculations
+full_data <- bind_rows(train_nyc, test_nyc) %>%
+  mutate(
+    precip_lag1 = lag(precipitation_mm, 1),
+    temp_lag1 = lag(temperature_F, 1),
+    snow_lag1 = lag(snowfall_cm, 1)
+    )
+
+# 2. Extract only the test portion for the forecast 
+# This preserves the calculated 'precip_lag1' but ensures the index is perfect
+test_bridge_clean <- full_data %>%
+  filter(pickup_hour > max(train_nyc$pickup_hour)) %>%
+  fill_gaps() # This ensures R sees no missing hours
+
+# 3. Forecast
+dynamic.for <- nyc_dynamic_regression %>% 
+  fabletools::forecast(new_data = test_bridge_clean) 
+
+dynamic.for %>%
+  autoplot(train_nyc) + geom_line(aes(y=.fitted), col="#D55", data=augment(nyc_dynamic_regression)) + labs(y="Demand", title="Total Demand of Uber/Lyft per Hour in NYC") + guides(color="none")
+
+autoplot(dynamic.for, color="#D55E00", level = NULL) + geom_line(aes(y = demand, color = "Actual"), data = test_nyc) +
+  geom_line(aes(y = .mean, color = "Forecast"), data = dynamic.for) + 
+  scale_color_manual(values = c("Forecast" = "#D55E00", "Actual" = "#000000")) +
+  labs(y="Demand", x="Hour", title="Total Demand of Uber/Lyft per Hour in NYC", subtitle = "Validation Data with SARIMAX Model", color = "")
+
+fabletools::accuracy(dynamic.for, test_nyc) %>% arrange(MAPE)
+```
+
+## TBATS
+
+```{r}
+library(forecast)
+
+y_train <- ts(train_nyc$demand)
+tbats_model <- tbats(y_train, seasonal.periods = c(24, 168))
+
+
+#In sample metrics
+fitted_values <- fitted(tbats_model)
+in_sample_metrics <- accuracy(fitted_values, y_train)
+print("In-sample accuracy:")
+print(in_sample_metrics)
+
+
+#Forecast
+tbats_for <- forecast::forecast(tbats_model, h = nrow(test_nyc))
+tbats_for
+plot(tbats_for)
+
+predictions <- as.numeric(tbats_for$mean)
+actuals <- as.numeric(test_nyc$demand)
+
+# Optional: MAPE, MAE, RMSE
+mae_val <- mean(abs(predictions - actuals))
+mape_val <- mean(abs((predictions - actuals)/actuals)) * 100
+rmse_val <- sqrt(mean((predictions - actuals)^2))
+
+cat("MAE:", mae_val, "\n")
+cat("MAPE:", mape_val, "%\n")
+cat("RMSE:", rmse_val, "\n")
+
+#length(tbats_for$mean)  # how many forecasted periods
+```
+
+```{r}
+#### Forecasting unseen data
+
+y_full <- ts(nyc_hourly_ts$demand)
+final_tbats_model <- tbats(y_full, seasonal.periods = c(24, 168))
+
+final_tbats_forecast <- forecast::forecast(final_tbats_model, h = 48)
+
+# Print the forecast values
+print(final_tbats_forecast)
+
+# Plot the forecast
+# This will show the full history plus the 7-day forecast
+plot(final_tbats_forecast)
+
+# You can use 'include' to see a more "zoomed-in" view (e.g., last 90 days)
+plot(final_tbats_forecast, include = 90)
+```
